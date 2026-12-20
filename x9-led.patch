@@ -1,0 +1,254 @@
+--- a/libfprint/drivers/synaptics/synaptics.c
++++ b/libfprint/drivers/synaptics/synaptics.c
+@@ -349,6 +349,98 @@
+     }
+ }
+ 
++/* Synaptics 06cb:019d LED_EX2, synaWudfBioUsb167 6.0.19.1167.
++ * Each event has a little-endian duration and six 20-byte actions. */
++typedef enum
++{
++  LED_IDLE,
++  LED_WAIT,
++  LED_MATCH,
++  LED_MISS,
++} SynLedEvent;
++
++static void
++build_led_packet (guint8 *packet, SynLedEvent event)
++{
++  memset (packet, 0, 125);
++  packet[0] = 0x39;
++
++  if (event == LED_MISS)
++    {
++      packet[1] = 0xe8; /* 1000 ms, alternating 166 ms actions */
++      packet[2] = 0x03;
++      packet[5] = packet[25] = 166;
++      packet[9] = packet[29] = 1;
++      packet[12] = packet[32] = 0x20;
++      packet[10] = packet[17] = packet[18] = 0x3c;
++      return;
++    }
++
++  for (guint i = 0; i < (event == LED_MATCH ? 4 : 6); i++)
++    packet[5 + i * 20 + 7] = 0x20;
++
++  if (event == LED_MATCH)
++    {
++      packet[1] = packet[5] = 0xf4; /* 500 ms */
++      packet[2] = packet[6] = 0x01;
++      packet[9] = 7;
++    }
++  else if (event == LED_WAIT)
++    {
++      /* Cap the otherwise indefinite indication if the daemon exits. */
++      packet[1] = 0x30;
++      packet[2] = 0x75;
++      packet[5] = packet[6] = 0xff;
++      packet[9] = 7;
++      packet[10] = packet[13] = packet[14] = 0x3c;
++    }
++}
++
++static gboolean
++set_led (FpDevice *device, SynLedEvent event)
++{
++  g_autoptr(FpiUsbTransfer) tx = fpi_usb_transfer_new (device);
++  g_autoptr(FpiUsbTransfer) rx = fpi_usb_transfer_new (device);
++  g_autoptr(GError) error = NULL;
++  guint8 packet[125];
++
++  build_led_packet (packet, event);
++  fpi_usb_transfer_fill_bulk (tx, USB_EP_REQUEST, sizeof packet);
++  tx->short_is_error = TRUE;
++  memcpy (tx->buffer, packet, sizeof packet);
++  fpi_usb_transfer_fill_bulk (rx, USB_EP_REPLY, 64);
++  if (!fpi_usb_transfer_submit_sync (tx, 250, &error) ||
++      !fpi_usb_transfer_submit_sync (rx, 250, &error))
++    {
++      fp_warn ("LED_EX2 transfer failed: %s", error->message);
++      return FALSE;
++    }
++
++  return rx->actual_length == 2 && rx->buffer[0] == 0 && rx->buffer[1] == 0;
++}
++
++
++static void
++start_led (FpiDeviceSynaptics *self)
++{
++  FpDevice *device = FP_DEVICE (self);
++
++  if (g_usb_device_get_pid (fpi_device_get_usb_device (device)) == 0x019d)
++    self->led_active = set_led (device, LED_WAIT);
++}
++
++/* The result is timed by the sensor. Do not clear it on finger removal. */
++static void
++finish_led (FpiDeviceSynaptics *self, SynLedEvent event)
++{
++  g_clear_pointer (&self->enroll_led_timer, g_source_destroy);
++  if (self->led_active)
++    {
++      self->led_active = FALSE;
++      set_led (FP_DEVICE (self), event);
++    }
++}
++
+ static void
+ cmd_ssm_done (FpiSsm *ssm, FpDevice *dev, GError *error)
+ {
+@@ -356,6 +448,7 @@
+   SynCmdMsgCallback callback = fpi_ssm_get_data (ssm);
+ 
+   self->cmd_ssm = NULL;
++  finish_led (self, LED_IDLE);
+ 
+   /* Notify about the SSM failure from here instead. */
+   if (error || self->cmd_complete_on_removal)
+@@ -607,6 +700,7 @@
+       if (resp->result == BMKT_SENSOR_STIMULUS_ERROR)
+         {
+           fp_info ("Match error occurred");
++          finish_led (self, LED_MISS);
+           fpi_device_identify_report (device, NULL, NULL,
+                                       fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL));
+           identify_complete_after_finger_removal (self, NULL);
+@@ -614,6 +708,7 @@
+       else if (resp->result == BMKT_FP_NO_MATCH)
+         {
+           fp_info ("Print didn't match");
++          finish_led (self, LED_MISS);
+           fpi_device_identify_report (device, NULL, NULL, NULL);
+           identify_complete_after_finger_removal (self, NULL);
+         }
+@@ -651,6 +746,7 @@
+                                                   (GEqualFunc) fp_print_equal,
+                                                   &index);
+ 
++        finish_led (self, found ? LED_MATCH : LED_MISS);
+         if (found)
+           fpi_device_identify_report (device, g_ptr_array_index (prints, index), print, NULL);
+         else
+@@ -686,10 +782,48 @@
+    * it matched, and that ID is then looked up in the gallery. */
+   self->action_starting = TRUE;
+   fpi_device_critical_enter (device);
++  start_led (self);
+   synaptics_sensor_cmd (self, 0, BMKT_CMD_ID_USER, NULL, 0, identify_msg_cb);
+ }
+ 
+ static void
++restore_enroll_led (FpDevice *device, gpointer user_data)
++{
++  FpiDeviceSynaptics *self = FPI_DEVICE_SYNAPTICS (device);
++
++  self->enroll_led_timer = NULL;
++  if (!self->led_active || !self->cmd_ssm ||
++      fpi_device_get_current_action (device) != FPI_DEVICE_ACTION_ENROLL ||
++      fpi_device_action_is_cancelled (device))
++    return;
++
++  /* LED_EX2 shares both bulk endpoints with BMKT. Only send it while
++   * the driver is waiting on the separate interrupt endpoint. */
++  if (fpi_ssm_get_cur_state (self->cmd_ssm) != SYNAPTICS_CMD_WAIT_INTERRUPT)
++    {
++      self->enroll_led_timer = fpi_device_add_timeout (device, 25, restore_enroll_led, NULL, NULL);
++      return;
++    }
++
++  self->led_active = set_led (device, LED_WAIT);
++}
++
++static void
++report_enroll_led (FpiDeviceSynaptics *self, gboolean accepted)
++{
++  FpDevice *device = FP_DEVICE (self);
++
++  if (!self->led_active || fpi_device_action_is_cancelled (device))
++    return;
++
++  /* Windows profiles 2 and 3 are identical to profiles 4 and 5. */
++  g_clear_pointer (&self->enroll_led_timer, g_source_destroy);
++  if (set_led (device, accepted ? LED_MATCH : LED_MISS))
++    self->enroll_led_timer = fpi_device_add_timeout (device, accepted ? 500 : 1000,
++                                                     restore_enroll_led, NULL, NULL);
++}
++
++static void
+ enroll_msg_cb (FpiDeviceSynaptics *self,
+                bmkt_response_t    *resp,
+                GError             *error)
+@@ -738,6 +872,13 @@
+         if (enroll_resp->progress < 100)
+           done_stages = MIN (done_stages, ENROLL_SAMPLES - 1);
+ 
++        /* One effect per report, even when multiple stages advance.
++         * At 100% wait for the final outcome before signaling success. */
++        if (enroll_resp->progress < 100)
++          report_enroll_led (self, done_stages > self->enroll_stage);
++        else
++          g_clear_pointer (&self->enroll_led_timer, g_source_destroy);
++
+         /* Emit a retry error if there has been no discernible
+          * progress. Some firmware revisions report more required
+          * touches. */
+@@ -759,18 +900,21 @@
+ 
+     case BMKT_RSP_ENROLL_PAUSED:
+       {
++        finish_led (self, LED_IDLE);
+         fp_info ("Enrollment has been paused!");
+         break;
+       }
+ 
+     case BMKT_RSP_ENROLL_RESUMED:
+       {
++        start_led (self);
+         fp_info ("Enrollment has been resumed!");
+         break;
+       }
+ 
+     case BMKT_RSP_ENROLL_FAIL:
+       {
++        finish_led (self, LED_MISS);
+         fp_info ("Enrollment has failed!: %d", resp->result);
+         if (resp->result == BMKT_FP_DATABASE_FULL)
+           {
+@@ -793,6 +937,7 @@
+       {
+         FpPrint *print = NULL;
+ 
++        finish_led (self, LED_MATCH);
+         fp_info ("Enrollment was successful!");
+ 
+         fpi_device_get_enroll_data (device, &print);
+@@ -852,6 +997,7 @@
+   self->action_starting = TRUE;
+   fpi_device_critical_enter (device);
+ 
++  start_led (self);
+   synaptics_sensor_cmd (self, 0, BMKT_CMD_ENROLL_USER, payload, user_id_len + 2, enroll_msg_cb);
+ }
+ 
+@@ -1243,6 +1389,8 @@
+ {
+   FpiDeviceSynaptics *self = FPI_DEVICE_SYNAPTICS (dev);
+ 
++  g_clear_pointer (&self->enroll_led_timer, g_source_destroy);
++
+   /* We just send out a cancel command and hope for the best. */
+   synaptics_sensor_cmd (self, -1, BMKT_CMD_CANCEL_OP, NULL, 0, NULL);
+ 
+--- a/libfprint/drivers/synaptics/synaptics.h
++++ b/libfprint/drivers/synaptics/synaptics.h
+@@ -113,6 +113,8 @@
+   FpiUsbTransfer       *cmd_pending_transfer;
+   gboolean              cmd_complete_on_removal;
+   gboolean              cmd_suspended;
++  gboolean              led_active;
++  GSource              *enroll_led_timer;
+ 
+   bmkt_sensor_version_t mis_version;
+ 

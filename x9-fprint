@@ -1,0 +1,81 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+if (( EUID == 0 )); then
+    echo "Run this script as a regular user. It calls sudo when needed." >&2
+    exit 1
+fi
+mode=${1:-test}
+finger=
+if [[ $mode == test && ${2:-} == --enroll ]]; then
+    finger=${3:-}
+    if [[ $# != 3 || ! $finger =~ ^(left|right)-(thumb|index-finger|middle-finger|ring-finger|little-finger)$ ]]; then
+        echo "Usage: $0 test --enroll FINGER (for example, left-index-finger)" >&2
+        exit 2
+    fi
+    enrolled=$(LC_ALL=C fprintd-list "$(id -un)")
+    if grep -Fqw -- "$finger" <<< "$enrolled"; then
+        echo "Already enrolled: $finger. Choose an unused finger." >&2
+        exit 1
+    fi
+    echo "Enrollment saves a real fingerprint even after the temporary library is removed."
+    read -r -p "Enroll $finger? Type yes to continue: " answer
+    [[ $answer == yes ]] || exit 1
+fi
+base=/usr/local/lib/x9-fprint
+conf=/etc/systemd/system/fprintd.service.d
+case "$mode" in
+    test) base=/run/x9-fprint; conf=/run/systemd/system/fprintd.service.d ;;
+    install|uninstall) ;;
+    *) echo "Usage: $0 [test|install|uninstall]" >&2; exit 2 ;;
+esac
+drop=$conf/90-x9-fingerprint-led.conf
+lib=$base/libfprint-2.so.2
+reload_service() {
+    sudo systemctl daemon-reload
+    sudo systemctl restart fprintd.service
+}
+restore() {
+    sudo rm -f -- "$drop"
+    reload_service
+    sudo rm -f -- "$lib"
+}
+if [[ $mode == uninstall ]]; then
+    if [[ -f $drop ]] && grep -Fxq "Environment=LD_LIBRARY_PATH=$base" "$drop"; then
+        restore
+    fi
+    exit 0
+fi
+if [[ -e $drop || -e $lib ]]; then
+    echo "Either $drop or $lib already exists. No changes made." >&2
+    exit 1
+fi
+sha256sum --check build/checksum
+sudo -v
+sudo install -d -m 755 "$base"
+sudo mkdir -p "$conf"
+trap restore EXIT
+trap 'exit 130' INT TERM
+sudo install -m 644 build/libfprint-2.so.2 "$lib"
+printf '[Service]\nEnvironment=LD_LIBRARY_PATH=%s\n' "$base" | sudo tee "$drop" >/dev/null
+reload_service
+pid=$(systemctl show -p MainPID --value fprintd.service)
+sudo grep -Fq " $lib" "/proc/$pid/maps" || {
+    echo 'The service did not load the local library.' >&2
+    exit 1
+}
+if [[ $mode == install ]]; then
+    trap - EXIT INT TERM
+fi
+echo 'Loaded libfprint with LED support. Touch the sensor when prompted.'
+if [[ -n $finger ]]; then
+    fprintd-enroll -f "$finger"
+    exit 0
+fi
+if [[ $mode == test && ${2:-} == --both ]]; then
+    echo "First, use a finger you have not enrolled."
+    fprintd-verify || echo "The first check returned no match or encountered an error."
+    sleep 2
+    echo "Now use an enrolled finger."
+fi
+fprintd-verify

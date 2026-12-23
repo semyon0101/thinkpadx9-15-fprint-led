@@ -1,6 +1,6 @@
 --- a/libfprint/drivers/synaptics/synaptics.c
 +++ b/libfprint/drivers/synaptics/synaptics.c
-@@ -349,6 +349,98 @@
+@@ -349,6 +349,96 @@
      }
  }
  
@@ -42,9 +42,7 @@
 +    }
 +  else if (event == LED_WAIT)
 +    {
-+      /* Cap the otherwise indefinite indication if the daemon exits. */
-+      packet[1] = 0x30;
-+      packet[2] = 0x75;
++      /* Leave the duration at zero until the next LED event (Windows profile 1). */
 +      packet[5] = packet[6] = 0xff;
 +      packet[9] = 7;
 +      packet[10] = packet[13] = packet[14] = 0x3c;
@@ -99,7 +97,7 @@
  static void
  cmd_ssm_done (FpiSsm *ssm, FpDevice *dev, GError *error)
  {
-@@ -356,6 +448,7 @@
+@@ -356,6 +446,7 @@
    SynCmdMsgCallback callback = fpi_ssm_get_data (ssm);
  
    self->cmd_ssm = NULL;
@@ -107,7 +105,7 @@
  
    /* Notify about the SSM failure from here instead. */
    if (error || self->cmd_complete_on_removal)
-@@ -607,6 +700,7 @@
+@@ -607,6 +698,7 @@
        if (resp->result == BMKT_SENSOR_STIMULUS_ERROR)
          {
            fp_info ("Match error occurred");
@@ -115,7 +113,7 @@
            fpi_device_identify_report (device, NULL, NULL,
                                        fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL));
            identify_complete_after_finger_removal (self, NULL);
-@@ -614,6 +708,7 @@
+@@ -614,6 +706,7 @@
        else if (resp->result == BMKT_FP_NO_MATCH)
          {
            fp_info ("Print didn't match");
@@ -123,7 +121,7 @@
            fpi_device_identify_report (device, NULL, NULL, NULL);
            identify_complete_after_finger_removal (self, NULL);
          }
-@@ -651,6 +746,7 @@
+@@ -651,6 +744,7 @@
                                                    (GEqualFunc) fp_print_equal,
                                                    &index);
  
@@ -131,7 +129,7 @@
          if (found)
            fpi_device_identify_report (device, g_ptr_array_index (prints, index), print, NULL);
          else
-@@ -686,10 +782,48 @@
+@@ -686,10 +780,48 @@
     * it matched, and that ID is then looked up in the gallery. */
    self->action_starting = TRUE;
    fpi_device_critical_enter (device);
@@ -180,7 +178,7 @@
  enroll_msg_cb (FpiDeviceSynaptics *self,
                 bmkt_response_t    *resp,
                 GError             *error)
-@@ -738,6 +872,13 @@
+@@ -738,6 +870,13 @@
          if (enroll_resp->progress < 100)
            done_stages = MIN (done_stages, ENROLL_SAMPLES - 1);
  
@@ -194,7 +192,7 @@
          /* Emit a retry error if there has been no discernible
           * progress. Some firmware revisions report more required
           * touches. */
-@@ -759,18 +900,21 @@
+@@ -759,18 +898,21 @@
  
      case BMKT_RSP_ENROLL_PAUSED:
        {
@@ -216,7 +214,7 @@
          fp_info ("Enrollment has failed!: %d", resp->result);
          if (resp->result == BMKT_FP_DATABASE_FULL)
            {
-@@ -793,6 +937,7 @@
+@@ -793,6 +935,7 @@
        {
          FpPrint *print = NULL;
  
@@ -224,7 +222,7 @@
          fp_info ("Enrollment was successful!");
  
          fpi_device_get_enroll_data (device, &print);
-@@ -852,6 +997,7 @@
+@@ -852,6 +995,7 @@
    self->action_starting = TRUE;
    fpi_device_critical_enter (device);
  
@@ -232,7 +230,7 @@
    synaptics_sensor_cmd (self, 0, BMKT_CMD_ENROLL_USER, payload, user_id_len + 2, enroll_msg_cb);
  }
  
-@@ -1243,6 +1389,8 @@
+@@ -1243,6 +1387,8 @@
  {
    FpiDeviceSynaptics *self = FPI_DEVICE_SYNAPTICS (dev);
  

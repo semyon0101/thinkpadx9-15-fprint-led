@@ -88,7 +88,7 @@ For this reader, libfprint handles verification through the driver's `identify()
 
 | Event | Windows profile | Effect |
 |---|---:|---|
-| Waiting for a finger | 1 | Steady green until a result arrives, up to 30 seconds |
+| Waiting for a finger | 1 | Steady green until the next LED event, with no fixed timeout |
 | Enrollment stage advanced | 2 | Brief brightness change lasting 500 ms |
 | Enrollment retry | 3 | Three flashes in one second, alternating every 166 ms |
 | Match | 4 | Brief brightness change lasting 500 ms |
@@ -99,7 +99,7 @@ The profiles come from the default table in [Synaptics Windows driver 6.0.19.116
 
 Each USB command contains 125 bytes. The first byte is the command code `0x39`. The next four bytes hold the duration in milliseconds in little-endian order. Six 20-byte action records follow. The driver sends the packet to endpoint `0x01` and reads the reply from endpoint `0x81`. Status `0x0000` means the sensor accepted the LED command. The fingerprint result arrives separately.
 
-The Windows table leaves the waiting period open-ended. The patch caps the green light at 30 seconds in case the service exits unexpectedly. This limit applies only to the light. The driver clears its `led_active` flag on the final result so that finishing the operation does not cut the effect short.
+Like Windows profile 1, the waiting command uses a zero duration. The LED stays green until a result, cancellation, or another LED command changes it. Applications can still time out. If the service crashes before clearing the LED, the light may stay on. The driver clears its `led_active` flag on the final result so that finishing the operation does not cut the effect short.
 
 ## Files to keep in Git
 

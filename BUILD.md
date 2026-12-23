@@ -21,7 +21,7 @@ The patch sends USB `LED_EX2` commands during identification and enrollment on S
 | Event | Record | Effect |
 |---|---:|---|
 | Check interrupted before a result | 0 | Return to the normal power indicator |
-| Waiting for a finger | 1 | Steady green until a result arrives, up to 30 seconds |
+| Waiting for a finger | 1 | Steady green until the next LED event, with no fixed timeout |
 | Enrollment stage advanced | 2 | Brief brightness change lasting 500 ms |
 | Enrollment retry | 3 | Three flashes in one second, alternating every 166 ms |
 | Match | 4 | Brief brightness change lasting 500 ms |

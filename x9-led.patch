@@ -1,9 +1,46 @@
 --- a/libfprint/drivers/synaptics/synaptics.c
 +++ b/libfprint/drivers/synaptics/synaptics.c
-@@ -349,6 +349,96 @@
+@@ -20,6 +20,11 @@
+
+ #include "drivers_api.h"
+
++#include <errno.h>
++#include <fcntl.h>
++#include <glib/gstdio.h>
++#include <unistd.h>
++
+ #include "fpi-byte-reader.h"
+
+ #include "synaptics.h"
+@@ -266,6 +271,9 @@
      }
  }
- 
+
++static void start_led (FpiDeviceSynaptics *self);
++static void suspend_led (FpiDeviceSynaptics *self);
++
+ static void
+ synaptics_cmd_run_state (FpiSsm   *ssm,
+                          FpDevice *dev)
+@@ -337,6 +345,7 @@
+       break;
+
+     case SYNAPTICS_CMD_SUSPENDED:
++      suspend_led (self);
+       /* The resume handler continues to the next state! */
+       fpi_device_critical_leave (dev);
+       fpi_device_suspend_complete (dev, NULL);
+@@ -344,11 +353,191 @@
+
+     case SYNAPTICS_CMD_RESUME:
+       fpi_device_critical_enter (dev);
++      if (self->led_active)
++        start_led (self);
+       fpi_ssm_jump_to_state (ssm, SYNAPTICS_CMD_WAIT_INTERRUPT);
+       break;
+     }
+ }
+
 +/* Synaptics 06cb:019d LED_EX2, synaWudfBioUsb167 6.0.19.1167.
 + * Each event has a little-endian duration and six 20-byte actions. */
 +typedef enum
@@ -72,17 +109,96 @@
 +  return rx->actual_length == 2 && rx->buffer[0] == 0 && rx->buffer[1] == 0;
 +}
 +
++/* Only the X9 installer creates this private runtime directory. The marker
++ * lets systemd restore white if the daemon exits during a scan. */
++#define WHITE_LED_MARKER "/run/x9-fprint-led/white-off"
++#define WHITE_LED_PATH "/sys/class/leds/tpacpi::power/brightness"
++
++static gboolean
++write_white_led (const char *value)
++{
++  int fd = g_open (WHITE_LED_PATH, O_WRONLY | O_CLOEXEC, 0);
++  if (fd < 0)
++    {
++      fp_warn ("Cannot open ThinkPad power LED: %s", g_strerror (errno));
++      return FALSE;
++    }
++
++  ssize_t len = strlen (value);
++  gboolean ok = write (fd, value, len) == len;
++  close (fd);
++  if (!ok)
++    fp_warn ("Cannot update ThinkPad power LED");
++  return ok;
++}
++
++static void
++restore_white (FpDevice *device, gpointer user_data)
++{
++  FpiDeviceSynaptics *self = FPI_DEVICE_SYNAPTICS (device);
++
++  self->white_timer = NULL;
++  /* Firmware can light the LED while sysfs still reports zero. Restore
++   * the normal awake state explicitly, as tested on the X9-15 Gen 1. */
++  if (self->white_hidden && write_white_led ("255\n"))
++    {
++      self->white_hidden = FALSE;
++      g_unlink (WHITE_LED_MARKER);
++    }
++}
++
++static void
++hide_white (FpiDeviceSynaptics *self)
++{
++  g_clear_pointer (&self->white_timer, g_source_destroy);
++  if (self->white_hidden ||
++      !g_file_set_contents (WHITE_LED_MARKER, "", 0, NULL))
++    return;
++
++  self->white_hidden = write_white_led ("0\n");
++  if (!self->white_hidden)
++    g_unlink (WHITE_LED_MARKER);
++}
++
++static gboolean
++supports_led (FpDevice *device)
++{
++  return g_usb_device_get_pid (fpi_device_get_usb_device (device)) == 0x019d;
++}
 +
 +static void
 +start_led (FpiDeviceSynaptics *self)
 +{
 +  FpDevice *device = FP_DEVICE (self);
 +
-+  if (g_usb_device_get_pid (fpi_device_get_usb_device (device)) == 0x019d)
-+    self->led_active = set_led (device, LED_WAIT);
++  if (!supports_led (device))
++    return;
++
++  hide_white (self);
++  self->led_active = set_led (device, LED_WAIT);
++  if (!self->led_active)
++    restore_white (device, NULL);
 +}
 +
-+/* The result is timed by the sensor. Do not clear it on finger removal. */
++static void
++show_result (FpiDeviceSynaptics *self, SynLedEvent event)
++{
++  FpDevice *device = FP_DEVICE (self);
++
++  if (!supports_led (device))
++    return;
++
++  /* Delete has no waiting phase. Reuse the match and miss profiles. */
++  if (event != LED_IDLE)
++    hide_white (self);
++  if (!set_led (device, event) || event == LED_IDLE)
++    restore_white (device, NULL);
++  else if (self->white_hidden)
++    self->white_timer = fpi_device_add_timeout (device, event == LED_MATCH ? 500 : 1000,
++                                                restore_white, NULL, NULL);
++}
++
++/* Do not cancel a timed result when the finger is removed. */
 +static void
 +finish_led (FpiDeviceSynaptics *self, SynLedEvent event)
 +{
@@ -90,22 +206,31 @@
 +  if (self->led_active)
 +    {
 +      self->led_active = FALSE;
-+      set_led (FP_DEVICE (self), event);
++      show_result (self, event);
 +    }
++}
++
++static void
++suspend_led (FpiDeviceSynaptics *self)
++{
++  g_clear_pointer (&self->white_timer, g_source_destroy);
++  if (self->led_active)
++    set_led (FP_DEVICE (self), LED_IDLE);
++  restore_white (FP_DEVICE (self), NULL);
 +}
 +
  static void
  cmd_ssm_done (FpiSsm *ssm, FpDevice *dev, GError *error)
  {
-@@ -356,6 +446,7 @@
+@@ -356,6 +545,7 @@
    SynCmdMsgCallback callback = fpi_ssm_get_data (ssm);
- 
+
    self->cmd_ssm = NULL;
 +  finish_led (self, LED_IDLE);
- 
+
    /* Notify about the SSM failure from here instead. */
    if (error || self->cmd_complete_on_removal)
-@@ -607,6 +698,7 @@
+@@ -607,6 +797,7 @@
        if (resp->result == BMKT_SENSOR_STIMULUS_ERROR)
          {
            fp_info ("Match error occurred");
@@ -113,7 +238,7 @@
            fpi_device_identify_report (device, NULL, NULL,
                                        fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL));
            identify_complete_after_finger_removal (self, NULL);
-@@ -614,6 +706,7 @@
+@@ -614,6 +805,7 @@
        else if (resp->result == BMKT_FP_NO_MATCH)
          {
            fp_info ("Print didn't match");
@@ -121,22 +246,22 @@
            fpi_device_identify_report (device, NULL, NULL, NULL);
            identify_complete_after_finger_removal (self, NULL);
          }
-@@ -651,6 +744,7 @@
+@@ -651,6 +843,7 @@
                                                    (GEqualFunc) fp_print_equal,
                                                    &index);
- 
+
 +        finish_led (self, found ? LED_MATCH : LED_MISS);
          if (found)
            fpi_device_identify_report (device, g_ptr_array_index (prints, index), print, NULL);
          else
-@@ -686,10 +780,48 @@
+@@ -686,10 +879,48 @@
     * it matched, and that ID is then looked up in the gallery. */
    self->action_starting = TRUE;
    fpi_device_critical_enter (device);
 +  start_led (self);
    synaptics_sensor_cmd (self, 0, BMKT_CMD_ID_USER, NULL, 0, identify_msg_cb);
  }
- 
+
  static void
 +restore_enroll_led (FpDevice *device, gpointer user_data)
 +{
@@ -156,7 +281,7 @@
 +      return;
 +    }
 +
-+  self->led_active = set_led (device, LED_WAIT);
++  start_led (self);
 +}
 +
 +static void
@@ -178,10 +303,10 @@
  enroll_msg_cb (FpiDeviceSynaptics *self,
                 bmkt_response_t    *resp,
                 GError             *error)
-@@ -738,6 +870,13 @@
+@@ -738,6 +969,13 @@
          if (enroll_resp->progress < 100)
            done_stages = MIN (done_stages, ENROLL_SAMPLES - 1);
- 
+
 +        /* One effect per report, even when multiple stages advance.
 +         * At 100% wait for the final outcome before signaling success. */
 +        if (enroll_resp->progress < 100)
@@ -192,61 +317,101 @@
          /* Emit a retry error if there has been no discernible
           * progress. Some firmware revisions report more required
           * touches. */
-@@ -759,18 +898,21 @@
- 
+@@ -759,18 +997,21 @@
+
      case BMKT_RSP_ENROLL_PAUSED:
        {
 +        finish_led (self, LED_IDLE);
          fp_info ("Enrollment has been paused!");
          break;
        }
- 
+
      case BMKT_RSP_ENROLL_RESUMED:
        {
 +        start_led (self);
          fp_info ("Enrollment has been resumed!");
          break;
        }
- 
+
      case BMKT_RSP_ENROLL_FAIL:
        {
 +        finish_led (self, LED_MISS);
          fp_info ("Enrollment has failed!: %d", resp->result);
          if (resp->result == BMKT_FP_DATABASE_FULL)
            {
-@@ -793,6 +935,7 @@
+@@ -793,6 +1034,7 @@
        {
          FpPrint *print = NULL;
- 
+
 +        finish_led (self, LED_MATCH);
          fp_info ("Enrollment was successful!");
- 
+
          fpi_device_get_enroll_data (device, &print);
-@@ -852,6 +995,7 @@
+@@ -852,6 +1094,7 @@
    self->action_starting = TRUE;
    fpi_device_critical_enter (device);
- 
+
 +  start_led (self);
    synaptics_sensor_cmd (self, 0, BMKT_CMD_ENROLL_USER, payload, user_id_len + 2, enroll_msg_cb);
  }
- 
-@@ -1243,6 +1387,8 @@
+
+@@ -884,11 +1127,13 @@
+       if (resp->result == BMKT_FP_DATABASE_NO_RECORD_EXISTS ||
+           resp->result == BMKT_FP_DATABASE_EMPTY)
+         {
++          show_result (self, LED_MATCH);
+           fp_info ("Database no record");
+           fpi_device_delete_complete (device, NULL);
+         }
+       else
+         {
++          show_result (self, LED_MISS);
+           fp_info ("Failed to delete enrolled user: %d", resp->result);
+           fpi_device_delete_complete (device,
+                                       fpi_device_error_new (FP_DEVICE_ERROR_GENERAL));
+@@ -896,6 +1141,7 @@
+       break;
+
+     case BMKT_RSP_DEL_USER_FP_OK:
++      show_result (self, LED_MATCH);
+       fp_info ("Successfully deleted enrolled user");
+       fpi_device_critical_leave (device);
+       fpi_device_delete_complete (device, NULL);
+@@ -959,6 +1205,7 @@
+       break;
+
+     case BMKT_RSP_DEL_FULL_DB_FAIL:
++      show_result (self, resp->result == BMKT_FP_DATABASE_EMPTY ? LED_MATCH : LED_MISS);
+       if (resp->result == BMKT_FP_DATABASE_EMPTY)
+         fpi_device_clear_storage_complete (device, NULL);
+       else
+@@ -967,6 +1214,7 @@
+       break;
+
+     case BMKT_RSP_DEL_FULL_DB_OK:
++      show_result (self, LED_MATCH);
+       fp_info ("Successfully deleted all enrolled user");
+       fpi_device_clear_storage_complete (device, NULL);
+       break;
+@@ -1243,6 +1491,8 @@
  {
    FpiDeviceSynaptics *self = FPI_DEVICE_SYNAPTICS (dev);
- 
+
 +  g_clear_pointer (&self->enroll_led_timer, g_source_destroy);
 +
    /* We just send out a cancel command and hope for the best. */
    synaptics_sensor_cmd (self, -1, BMKT_CMD_CANCEL_OP, NULL, 0, NULL);
- 
+
 --- a/libfprint/drivers/synaptics/synaptics.h
 +++ b/libfprint/drivers/synaptics/synaptics.h
-@@ -113,6 +113,8 @@
+@@ -113,6 +113,10 @@
    FpiUsbTransfer       *cmd_pending_transfer;
    gboolean              cmd_complete_on_removal;
    gboolean              cmd_suspended;
 +  gboolean              led_active;
++  gboolean              white_hidden;
++  GSource              *white_timer;
 +  GSource              *enroll_led_timer;
- 
+
    bmkt_sensor_version_t mis_version;
- 
+

@@ -16,7 +16,7 @@ Run `bash x9-fprint install` to keep the local build active or `bash x9-fprint u
 
 Only fprintd receives the custom `LD_LIBRARY_PATH`. **Updates.** This local build includes only the Synaptics driver. Your package manager does not update it. When upgrading libfprint or fprintd, restore the system library, check patch compatibility, and rebuild. Use trusted sources because a system service loads the library.
 
-The patch sends USB `LED_EX2` commands during identification and enrollment on Synaptics `06cb:019d`. The profiles come from the default table in [Synaptics Windows driver 6.0.19.1167](https://www.catalog.update.microsoft.com/Search.aspx?q=USB%5CVID_06CB%26PID_019D). In that version of `synaWudfBioUsb167.dll`, the table starts at file offset `0x107360`. Building and running the patch on Linux requires no Windows files. Each record occupies 124 bytes.
+The patch sends USB `LED_EX2` commands during identification, enrollment, and deletion on Synaptics `06cb:019d`. The profiles come from the default table in [Synaptics Windows driver 6.0.19.1167](https://www.catalog.update.microsoft.com/Search.aspx?q=USB%5CVID_06CB%26PID_019D). In that version of `synaWudfBioUsb167.dll`, the table starts at file offset `0x107360`. Building and running the patch on Linux requires no Windows files. Each record occupies 124 bytes.
 
 | Event | Record | Effect |
 |---|---:|---|
@@ -26,8 +26,16 @@ The patch sends USB `LED_EX2` commands during identification and enrollment on S
 | Enrollment retry | 3 | Three flashes in one second, alternating every 166 ms |
 | Match | 4 | Brief brightness change lasting 500 ms |
 | No match or scan retry | 5 | Three flashes in one second, alternating every 166 ms |
+| Delete succeeded or the print was already absent | 4 | 500 ms success effect |
+| Reader rejected deletion | 5 | Three flashes in one second |
 
 The driver starts the result profile when the reader reports the outcome. The reader handles the timing. Enrollment uses records 2 and 3, which are byte-for-byte identical to records 4 and 5. The driver schedules the next green light with a GLib timer and defers the USB command while the bulk endpoints are busy. Windows settings may vary with device configuration and driver version.
+
+## White LED diagnostics
+
+The helper adds `RuntimeDirectory=x9-fprint-led` and an `ExecStopPost` recovery command on the X9-15 Gen 1. While the patch controls the white LED, it keeps a marker at `/run/x9-fprint-led/white-off`. If fprintd exits with this marker present, systemd attempts to restore white. The helper does not change sysfs permissions. Without write access the driver can still send color commands.
+
+Use `systemctl cat fprintd.service` to check the drop-in and `journalctl -u fprintd.service -b` to check for power LED write failures. To test color contrast, use `bash x9-fprint test --both` with the previous installation removed. The standalone USB test below only controls the color LED. Testing the deletion effect on a real print would remove it.
 
 ## Build
 

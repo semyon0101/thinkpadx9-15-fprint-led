@@ -36,6 +36,10 @@ reload_service() {
     sudo systemctl restart fprintd.service
 }
 restore() {
+    # Let the last timed effect finish before removing the service drop-in.
+    if [[ -e /run/x9-fprint-led/white-off ]]; then
+        sleep 1.1
+    fi
     sudo rm -f -- "$drop"
     reload_service
     sudo rm -f -- "$lib"
@@ -57,7 +61,18 @@ sudo mkdir -p "$conf"
 trap restore EXIT
 trap 'exit 130' INT TERM
 sudo install -m 644 build/libfprint-2.so.2 "$lib"
-printf '[Service]\nEnvironment=LD_LIBRARY_PATH=%s\n' "$base" | sudo tee "$drop" >/dev/null
+{
+    printf '[Service]\nEnvironment=LD_LIBRARY_PATH=%s\n' "$base"
+    if [[ -r /sys/class/dmi/id/product_version &&
+          $(< /sys/class/dmi/id/product_version) == 'ThinkPad X9-15 Gen 1' &&
+          -e /sys/class/leds/tpacpi::power/brightness ]]; then
+        cat <<'UNIT'
+RuntimeDirectory=x9-fprint-led
+RuntimeDirectoryMode=0755
+ExecStopPost=-/bin/sh -c 'if test -f /run/x9-fprint-led/white-off; then echo 255 > /sys/class/leds/tpacpi::power/brightness; fi'
+UNIT
+    fi
+} | sudo tee "$drop" >/dev/null
 reload_service
 pid=$(systemctl show -p MainPID --value fprintd.service)
 sudo grep -Fq " $lib" "/proc/$pid/maps" || {

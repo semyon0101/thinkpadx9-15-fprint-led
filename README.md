@@ -2,7 +2,7 @@
 
 This **libfprint** patch turns the power button LED green while the reader waits for a finger. A match briefly changes the brightness. A failed scan triggers three flashes. The reader runs these effects in response to USB commands.
 
-Verification tested with `fprintd-verify` on a **ThinkPad X9-15 Gen 1** running Arch Linux with a **Synaptics 06cb:019d** reader. The patch checks the USB ID only. Other laptop models remain untested.
+Verification tested with `fprintd-verify` on a **ThinkPad X9-15 Gen 1** running Arch Linux with a **Synaptics 06cb:019d** reader. The USB commands target this reader ID. The helper enables white LED control only on the ThinkPad X9-15 Gen 1. Other laptop models remain untested.
 
 ## Before you start
 
@@ -13,7 +13,7 @@ lsusb -d 06cb:019d
 fprintd-verify
 ```
 
-The first command should list the reader. The second should report `verify-match`. The patch adds LED feedback during identification and enrollment. It leaves the matching algorithm, template storage, and PAM configuration unchanged.
+The first command should list the reader. The second should report `verify-match`. The patch adds LED feedback during identification, enrollment, and deletion. It leaves the matching algorithm, template storage, and PAM configuration unchanged.
 
 ## Build from source
 
@@ -76,6 +76,14 @@ The helper checks the build checksum, copies the library to `/usr/local/lib/x9-f
 
 **Updates.** This local build includes only the Synaptics driver. Your package manager does not update it. When upgrading libfprint or fprintd, restore the system library, check patch compatibility, and rebuild. Use trusted sources because a system service loads the library.
 
+## White power indicator
+
+On the X9-15 Gen 1, white light can wash out the green and red LEDs. The helper enables white LED control when the model matches and `/sys/class/leds/tpacpi::power/brightness` exists. Reinstall the helper configuration along with the new library when upgrading from a previous build.
+
+The driver writes `0` before the waiting or deletion effect. White stays off between enrollment touches. A timer restores steady white (`255`) after the final 500 ms or 1000 ms effect. Cancelling restores white immediately. During verification, the driver's suspend handler clears the scan indication and its resume handler restarts it if the reader is still waiting. The driver uses the normal awake brightness because the firmware can light the button even when sysfs reports zero. A custom off or dim setting will therefore return to steady white.
+
+Deletion feedback is a Linux extension that reuses the match and miss profiles. It follows the reader's response, including the driver's existing success handling for missing prints. No additional delete requests are sent. Local validation errors and USB transport failures do not generate deletion effects.
+
 ## How it works
 
 The power button shows both power and fingerprint status. On the tested X9, Linux exposes brightness through `/sys/class/leds/tpacpi::power/`. The Synaptics USB controller provides a separate way to control the fingerprint indicator. No BIOS changes or direct writes to embedded controller registers are required.
@@ -93,6 +101,8 @@ For this reader, libfprint handles verification through the driver's `identify()
 | Enrollment retry | 3 | Three flashes in one second, alternating every 166 ms |
 | Match | 4 | Brief brightness change lasting 500 ms |
 | No match or scan retry | 5 | Three flashes in one second, alternating every 166 ms |
+| Delete succeeded or the print was already absent | 4 | 500 ms success effect |
+| Reader rejected deletion | 5 | Three flashes in one second |
 | Check interrupted before a result | 0 | Return to the normal power indicator |
 
 The profiles come from the default table in [Synaptics Windows driver 6.0.19.1167](https://www.catalog.update.microsoft.com/Search.aspx?q=USB%5CVID_06CB%26PID_019D). In that version of `synaWudfBioUsb167.dll`, the table starts at file offset `0x107360`. Building and running the patch on Linux requires no Windows files.
